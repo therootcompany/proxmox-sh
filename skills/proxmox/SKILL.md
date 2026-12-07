@@ -84,7 +84,9 @@ Switch with `env-switch proxmox-sh <profile-name>` if needed.
   MUST read `references/minimum-permissions.csv` on 403 errors, new token
   setup, or when advising what a token can/cannot do.
 - **Agent runs all scripts.** Only escalate to the user on actual roadblocks.
-- **MUST pass `--os vztmpl/...`** to `proxmox-create` (required in current version).
+- **ALWAYS pass `--env <profile>`** to `proxmox-create` — never rely on
+  `current`.
+- **`--os`** takes an alias (`debian13`, `alpine23`, …) or a full `vztmpl/...` path.
 - **MUST get explicit permission** before touching `~/.ssh/config`.
 - **Validate pool before create.** The env's `PROXMOX_RESOURCE_POOL` may not exist.
   Run `proxmox-sh-resources` and pick from the listed pools.
@@ -111,8 +113,6 @@ Host feat-foo.example.com
     ProxyCommand sclient --alpn ssh %h
 ```
 
-**proxmox-create** writes to `/dev/tty` which fails without a terminal.
-Wrap with expect: `expect -c 'spawn proxmox-create ...; expect eof'`
 See `proxmox-create-vm` sub-skill for flags, sizing, VMID/IP scheme.
 
 ## Post-Create

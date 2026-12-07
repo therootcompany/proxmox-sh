@@ -28,24 +28,38 @@ Present the numbered list to the user. Guide the choice:
 - Prefer: `custom` > `bnna` variant > `standard`
 - The `default` tag marks the env's `PROXMOX_TEMPLATE_DEFAULT`
 
+`--os` takes distro aliases (alpine, debian, ubuntu families) or a full
+`[storage:]vztmpl/...` path for custom/variant templates. Run
+`proxmox-create --help` for the current alias list.
+
 ### Step 3: Confirm before creating
 
 NEVER: Run `proxmox-create` without first presenting the plan to the user (hostname, template, RAM/vCPU/storage, active profile) and receiving explicit confirmation.
 
 ### Step 4: Run the command
 
-MUST: Always pass `--os` with a full `vztmpl/...` path.
+MUST: Always pass `--env <profile>` -- never rely on `current`.
+Flags go before the hostname positional argument.
 
-Wrap with `expect` to provide a pty (`proxmox-create` writes to `/dev/tty`):
+Create takes seconds (create task + TLS cert poll):
 
 ```sh
-expect -c 'spawn proxmox-create <hostname> \
+proxmox-create --env <profile> \
     --os <PROXMOX_TEMPLATE_DEFAULT> \
-    --storage <gb> --ram <mb> --vcpus <n>; \
-    expect eof'
+    --os-storage <gb> --extra-storage <gb> --ram <mb> --vcpus <n> <hostname> [key-source]
 ```
 
-Output shows the assigned CTID, IP, and direct-IP domains. Example:
+`--storage` is deprecated -- use `--os-storage` (rootfs, typically 2 or 8;
+default 8) or `--extra-storage` (`/mnt/storage`).
+
+For flags, aliases, and ranges see `proxmox-create --help`.
+Override the env's default node with `--target-node <node>` on
+multi-node clusters (e.g. prod).
+
+The tool prints the resolved env, node, and prefix for confirmation, then
+waits for the create task and polls for the TLS cert.
+
+On success it shows the assigned CTID, IP, and direct-IP domains:
 
 ```
 CTID:    1104209
@@ -67,24 +81,21 @@ Direct:  tls-10-11-4-209.<DIRECT_IP_DOMAIN>
 For cloud-init KVM VMs (private network; public 443 proxied by the TLS router):
 
 ```sh
-proxmox-create --kvm debian13 <hostname>                    # image alias
-proxmox-create --import 'sharedstor:import/<file>.qcow2' <hostname>
-proxmox-create --kvm alpine24 --ciuser app <hostname>
+proxmox-create --env <profile> --kvm debian13 <hostname> [key-source]
+proxmox-create --env <profile> --import 'sharedstor:import/<file>.qcow2' <hostname> [key-source]
+proxmox-create --env <profile> --kvm alpine24 --ciuser app <hostname> [key-source]
 ```
 
-- `--os`/`--ct`/`--template <name-or-vztmpl-path>` create an LXC container.
-- `--kvm`/`--import <name-or-import-path>` create a KVM cloud-init VM
-  (`debian13`, `debian12`, `alpine24`, `ubuntu24`, or
-  `[storage:]import/<file>.qcow2`).
-- The two are mutually exclusive: either a CT or a VM.
-- Vendor template (e.g. QGA): `--civendor <image>` — the `--kvm <image>`
-  (`debian13`, `debian12`, `alpine24`, `ubuntu24` → `civendor-<image>.yaml`
-  from `PROXMOX_SNIPPET_STORAGE`), or `--civendor '<file>.yaml'` /
-  `'storage-name:snippets/<file>.yaml'`; `--civendor none` disables it.
-  `PROXMOX_VENDOR_SNIPPET` is the last fallback.
-- `--ciuser <name>` creates a named cloud-init user (wheel + your keys);
-  the default is `app` (PVE's own default, root, is unusable on Alpine —
-  root refuses key auth). Privilege escalation on Alpine: no `sudo`
+`[key-source]` provides the instance's ssh authorized keys: an
+authorized_keys file path, https URL, or raw key string. Agents should
+ALWAYS pass it explicitly.
+
+`--os`/`--ct`/`--template` (LXC) and `--kvm`/`--import` (KVM) are mutually
+exclusive. For aliases and `--civendor`/`--ciuser` syntax see
+`proxmox-create --help`.
+
+- Default cloud-init user is `app` (PVE's own default, root, is unusable on
+  Alpine — root refuses key auth). Privilege escalation on Alpine: no `sudo`
   binary, but `doas` works passwordless (wheel group, default doas.conf).
 - **`runcmd` runs ONCE per disk.** Changing the vendor snippet and rebuilding
   the ISO re-runs config-stage modules but not `runcmd` — for snippet fixes,
@@ -94,19 +105,23 @@ proxmox-create --kvm alpine24 --ciuser app <hostname>
 
 ## Container Layout
 
-- `/` (rootfs) -- 8 GB, fixed, from `PROXMOX_FS_POOL`
-- `/mnt/storage` -- `--storage` size, from `PROXMOX_DATA_POOL`
+- `/` (rootfs) -- the OS. `--os-storage` size (default 8 GB), from `PROXMOX_FS_POOL`
+- `/mnt/storage` -- deployed applications and their data. `--extra-storage`
+  size, from `PROXMOX_DATA_POOL`
 
-The `--storage` flag sets `/mnt/storage` size, not rootfs.
+`--storage` is deprecated (it aliased `--extra-storage`).
 
 ## Standard Sizing
 
-| Tier | RAM | vCPU | Storage | Use case |
-|------|-----|------|---------|----------|
-| Minimal | 512 MB | 1 | 1 GB | Static sites, simple services |
-| Dev | 2048 MB | 2 | 10 GB | Development instances |
-| Standard | 4096 MB | 2 | 20 GB | Production services |
-| Heavy | 8192 MB | 4 | 50 GB | Databases, build servers |
+RAM/vCPU only -- extra storage is opt-in (`--extra-storage`, default 0.1 GB).
+Add it when the guest will actually run applications with data on disk.
+
+| Tier | RAM | vCPU | Use case |
+|------|-----|------|----------|
+| Minimal | 512 MB | 1 | Static sites, simple services |
+| Dev | 2048 MB | 2 | Development instances |
+| Standard | 4096 MB | 2 | Production services |
+| Heavy | 8192 MB | 4 | Databases, build servers |
 
 ## VMID and IP Assignment
 
@@ -123,7 +138,7 @@ GW:     10.11.4.1
 ## Post-Creation
 
 1. **TLS certificate** -- `proxmox-create` initiates ACME issuance automatically.
-   TLS issuance continues after `expect eof` returns -- the container is created
+   Issuance may still be in flight when create returns -- the container exists
    but SSH via the `tls-` domain won't work until the cert is ready (~10-30s).
 2. **DNS** -- Set up friendly domains (see `proxmox-dns` skill)
 3. **SSH access** -- Wait for container init and TLS cert, then confirm:
