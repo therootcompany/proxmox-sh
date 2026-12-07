@@ -405,6 +405,8 @@ fn_create_vm() (
 	my_cicustom="${12}"
 	my_ciuser="${13}"
 	my_extra_disk="${14}"
+	my_cpu="${15}"
+	my_memory_min="${16:-${my_memory}}"
 
 	my_password="$(
 		xxd -l12 -ps /dev/urandom |
@@ -447,9 +449,11 @@ fn_create_vm() (
 			--data-urlencode "name=${my_hostname}" \
 			--data-urlencode 'ostype=l26' \
 			--data-urlencode "memory=${my_memory}" \
+			--data-urlencode "balloon=${my_memory_min}" \
 			--data-urlencode 'sockets=1' \
 			--data-urlencode "cores=${my_cores}" \
 			--data-urlencode "cpulimit=${my_cpulimit}" \
+			--data-urlencode "cpu=${my_cpu}" \
 			--data-urlencode 'agent=1' \
 			--data-urlencode 'scsihw=virtio-scsi-single' \
 			--data-urlencode 'onboot=1' \
@@ -752,7 +756,9 @@ fn_help() (
 	echo "    --os/--ct/--template and --kvm/--import are mutually exclusive (CT or VM)"
 	echo "    --vcpus 2             # range: 1-12"
 	echo "    --vcpu-limit 1.5      # range: 0.01 to --vcpus (default: --vcpus, i.e. no throttling)"
+	echo "    --cpu 'x86-64-v2-AES' # KVM CPU model, a PVE alias (default: x86-64-v2-AES)"
 	echo "    --ram 512             # range: 64-24576 MB"
+	echo "    --min-ram <mb>        # KVM minimum guaranteed RAM (default: --ram; host may balloon-evict down to it)"
 	echo "    --extra-storage 0.1   # range: 0.1-250.0 GB, /mnt/storage"
 	echo "    --os-storage 8        # range: 0.2-50.0 GB, / rootfs"
 	echo ""
@@ -804,7 +810,9 @@ main() (
 	my_os_given=''
 	my_vcpus='2'
 	my_vcpu_limit=''
+	my_cpu='x86-64-v2-AES'
 	my_ram='512'
+	my_memory_min=''
 	my_extra_storage='0.1'
 	my_os_storage='8'
 	my_ha_group=''
@@ -910,6 +918,12 @@ main() (
 						;;
 				esac
 				;;
+			--cpu)
+				my_cpu="${1:-}"
+				if test -n "${my_cpu}"; then
+					shift
+				fi
+				;;
 			--target-node)
 				my_target_node="${1:-}"
 				case "${my_target_node}" in
@@ -1009,6 +1023,12 @@ main() (
 					return 1
 				fi
 				shift
+				;;
+			--min-ram)
+				my_memory_min="${1:-}"
+				if test -n "${my_memory_min}"; then
+					shift
+				fi
 				;;
 			--extra-storage | --storage)
 				my_extra_storage="${1:-}"
@@ -1219,7 +1239,7 @@ main() (
 
 	if test -n "${my_vm}"; then
 		my_task_id="$(
-			fn_create_vm "${my_target_node}" "${PROXMOX_VLAN:-}" "${my_next_unit}" "${my_hostname}" "${my_pubkeys}" "${my_vm_image}" "${my_ram}" "${my_os_storage}" "${my_vcpus}" "${my_vcpu_limit}" "${my_vmid}" "${my_cicustom}" "${my_ciuser}" "${my_extra_storage}"
+			fn_create_vm "${my_target_node}" "${PROXMOX_VLAN:-}" "${my_next_unit}" "${my_hostname}" "${my_pubkeys}" "${my_vm_image}" "${my_ram}" "${my_os_storage}" "${my_vcpus}" "${my_vcpu_limit}" "${my_vmid}" "${my_cicustom}" "${my_ciuser}" "${my_extra_storage}" "${my_cpu}" "${my_memory_min}"
 		)"
 	else
 		my_task_id="$(
