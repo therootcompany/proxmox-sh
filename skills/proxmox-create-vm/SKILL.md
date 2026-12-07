@@ -144,8 +144,13 @@ GW:     10.11.4.1
 3. **SSH access** -- Wait for container init and TLS cert, then confirm:
 
 ```sh
-sh ~/Agents/skills/proxmox/scripts/proxmox-sh-ssh-wait <direct-ip-domain> [<friendly-domain>]
+sh ~/Agents/skills/proxmox/scripts/proxmox-sh-ssh-wait [-e '<ssh-opts>'] <direct-ip-domain> [<friendly-domain>]
 ```
+
+`-e` REPLACES the script's default ssh options (flags before positional
+args); include what the environment needs, e.g. when the agent key is the
+authorized one:
+`-e '-o IdentitiesOnly=no -o StrictHostKeyChecking=accept-new'`.
 
 Phase 1: SSH on direct-IP with backoff (7s/15s/15s), auto-detects user (`root` standard, `app` bnna).
 Phase 2: If friendly domain given, polls DNS propagation (max 20s).

@@ -146,6 +146,12 @@ ssh-wait script handles the backoff timing automatically:
 sh ~/Agents/skills/proxmox/scripts/proxmox-sh-ssh-wait <direct-ip-domain> [<friendly-domain>]
 ```
 
+Flags come first; `-e '<ssh-opts>'` forwards options verbatim to ssh.
+This fleet's default `IdentitiesOnly=yes` blocks agent keys, so pass
+`-e '-o IdentitiesOnly=no -o StrictHostKeyChecking=accept-new'` (per the
+`~/.ssh/config` comment) when the agent key is the authorized one; `-e`
+replaces the script's default ssh options.
+
 Phase 1: SSH on direct-IP with backoff (7s/15s/15s), auto-detects user
 (`root` for standard templates, `app` for bnna/custom templates).
 Phase 2: If friendly domain given, polls DNS propagation via SSH (max 20s).
