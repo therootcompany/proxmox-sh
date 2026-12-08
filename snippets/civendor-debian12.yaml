@@ -15,9 +15,17 @@
 #   with no mounted filesystem and no partition table (device naming is not
 #   stable: the root image may be sda or sdb); format it ext4 and mount it
 #   at /mnt/storage (fstab entry by UUID).
+write_files:
+  - path: /etc/ssh/sshd_config.d/10-keys-only.conf
+    permissions: '0644'
+    content: |
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      PermitRootLogin prohibit-password
 runcmd:
   - DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends qemu-guest-agent e2fsprogs
   - systemctl enable --now qemu-guest-agent
+  - systemctl restart ssh
   - for b_disk in /dev/sd?; do test -b "$b_disk" || continue; mount | grep -q "^$b_disk " && continue; ls "$b_disk"[0-9] >/dev/null 2>&1 && continue; b_extra="$b_disk"; break; done
   - if test -n "$b_extra"; then mkfs.ext4 "$b_extra"; fi
   - if test -n "$b_extra"; then b_extra_uuid=$(tune2fs -l "$b_extra" | sed -n 's/^Filesystem UUID:[[:space:]]*//p'); fi

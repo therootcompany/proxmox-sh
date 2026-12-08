@@ -8,9 +8,11 @@
 #   /etc/resolv.conf is never rendered; the cc_resolv_conf module below
 #   writes it in the cloud-config stage, before any runcmd. Nameservers
 #   are site-wide.
-# - SSH: the account starts LOCKED and the script always sends cipassword;
-#   without it OpenSSH refuses publickey auth for it (sshkeys apply once
-#   cloud-init sets the password).
+# - SSH: keys-only. The drop-in below turns off PasswordAuthentication and
+#   KbdInteractiveAuthentication and pins PermitRootLogin. Alpine's sshd_config
+#   already carries `Include /etc/ssh/sshd_config.d/*.conf` (verified 2026-12-08),
+#   and cloud-init writes its own 50-cloud-init.conf (PasswordAuthentication no);
+#   our 10- file is read before it.
 # - QGA: not in the image; install it so the PVE 'agent: 1' config works
 #   (openrc: add to the default runlevel AND start it this boot).
 # - Extra storage: the script's second disk (PVE scsi1) is the one sd* disk
@@ -24,10 +26,18 @@ resolv_conf:
     - 198.60.22.2
     - 1.1.1.3
     - 9.9.9.9
+write_files:
+  - path: /etc/ssh/sshd_config.d/10-keys-only.conf
+    permissions: '0644'
+    content: |
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      PermitRootLogin prohibit-password
 runcmd:
   - apk add --no-cache qemu-guest-agent e2fsprogs
   - rc-update add qemu-guest-agent default
   - rc-service qemu-guest-agent start
+  - rc-service sshd restart
   - for b_disk in /dev/sd?; do test -b "$b_disk" || continue; mount | grep -q "^$b_disk " && continue; ls "$b_disk"[0-9] >/dev/null 2>&1 && continue; b_extra="$b_disk"; break; done
   - if test -n "$b_extra"; then mkfs.ext4 "$b_extra"; fi
   - if test -n "$b_extra"; then b_extra_uuid=$(tune2fs -l "$b_extra" | sed -n 's/^Filesystem UUID:[[:space:]]*//p'); fi

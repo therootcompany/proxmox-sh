@@ -3,6 +3,10 @@
 # (public 443 proxied to the guest by the TLS router).
 #
 # - DNS: rendered natively from cloud-init (no fix needed).
+# - SSH: keys-only. The image already ships
+#   /etc/ssh/sshd_config.d/60-cloudimg-settings.conf with
+#   PasswordAuthentication no (verified 2026-12-08); the drop-in below is read
+#   first (10- before 60-).
 # - QGA: installed + started (enable --now is idempotent if the image
 #   already ships it).
 # - Extra storage: the script's second disk (PVE scsi1) is the one sd* disk
@@ -16,8 +20,16 @@ packages:
   - screen
   - fish
   - zstd
+write_files:
+  - path: /etc/ssh/sshd_config.d/10-keys-only.conf
+    permissions: '0644'
+    content: |
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      PermitRootLogin prohibit-password
 runcmd:
   - systemctl enable --now qemu-guest-agent
+  - systemctl restart ssh
   - for b_disk in /dev/sd?; do test -b "$b_disk" || continue; mount | grep -q "^$b_disk " && continue; ls "$b_disk"[0-9] >/dev/null 2>&1 && continue; b_extra="$b_disk"; break; done
   - if test -n "$b_extra"; then mkfs.ext4 "$b_extra"; fi
   - if test -n "$b_extra"; then b_extra_uuid=$(tune2fs -l "$b_extra" | sed -n 's/^Filesystem UUID:[[:space:]]*//p'); fi
