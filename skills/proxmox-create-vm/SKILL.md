@@ -159,5 +159,7 @@ authorized one:
 
 Phase 1: SSH on direct-IP; delays escalate 7s/15s/15s, then 30s, then 60s until
 `--max-wait` is spent. Auto-detects user (`root` standard, `app` bnna).
+A host-key mismatch (reused VMID, freshly created guest) is reported with the
+`ssh-keygen -R <host>` to run; clear it and rerun.
 Phase 2: If friendly domain given, polls DNS propagation (max 20s).
 On DNS WARN, verify CNAME (subdomain) or A+SRV (apex) records via domainpanel.

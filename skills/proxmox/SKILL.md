@@ -150,14 +150,17 @@ Flags come first. `--max-wait <seconds>` is the phase-1 budget: 37s default
 (LXC). A `--kvm` guest's first boot takes minutes, so pass `--max-wait 180` for
 Alpine and `--max-wait 600` for Debian or Ubuntu.
 
-`-e '<ssh-opts>'` replaces the options ssh is run with. This fleet's default
-`IdentitiesOnly=yes` blocks agent keys, so pass
-`-e '-o IdentitiesOnly=no -o StrictHostKeyChecking=accept-new'` (per the
-`~/.ssh/config` comment) when the agent key is the authorized one.
+`-e '<ssh-opts>'` replaces the options ssh is run with. When the local ssh config
+pins `IdentitiesOnly=yes`, ssh only offers the keys listed as `IdentityFile`, so an
+agent-held key is never tried; pass
+`-e '-o IdentitiesOnly=no -o StrictHostKeyChecking=accept-new'` in that case.
 
 Phase 1: SSH on direct-IP; delays escalate 7s/15s/15s, then 30s, then 60s until
 `--max-wait` is spent. Auto-detects user (`root` for standard templates, `app`
 for bnna/custom templates).
+
+A host-key mismatch -- a reused VMID with a freshly created guest -- is reported
+with the exact `ssh-keygen -R <host>` to run. Clear it and rerun ssh-wait.
 Phase 2: If friendly domain given, polls DNS propagation via SSH (max 20s).
 
 ### 3. Summary

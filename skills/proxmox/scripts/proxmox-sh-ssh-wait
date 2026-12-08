@@ -31,6 +31,9 @@ set -u
 # Phase 1: Wait for SSH on the direct-IP domain until --max-wait is spent.
 # Phase 2: If a friendly domain is given, poll DNS propagation (max 20s).
 #
+# A host-key mismatch (reused VMID, freshly created guest) is reported with the
+# ssh-keygen -R command to run, once per host.
+#
 # If the friendly domain fails to resolve, the script prints a WARN
 # instructing the agent to verify the DNS record was created correctly
 # (CNAME for subdomains, A+SRV for apex domains).
@@ -52,6 +55,7 @@ fn_usage() {
 	echo ""
 	echo "Wait for SSH readiness after container or VM creation."
 	echo "Tries root first, then app if auth denied."
+	echo "If a host-key mismatch is detected, prints the ssh-keygen -R command to run."
 	echo "If friendly domain given, polls DNS propagation (max 20s)."
 	echo "-e replaces the script's default ssh options (e.g. -o IdentitiesOnly=no)."
 	echo "--max-wait is the phase-1 budget in seconds:"
@@ -68,35 +72,59 @@ fn_delay() {
 	esac
 }
 
+b_key_warned=0
+
 fn_try_ssh() {
 	a_user="${1}"
 	a_host="${2}"
 	a_extra="${3:-}"
 	# either the defaults, or the caller's options when -e is set
+	# stderr is captured, not discarded: a host-key mismatch needs a hint.
+	# `|| b_ssh_status=$?` keeps set -e from aborting the function on a failed probe.
+	b_ssh_status=0
 	if test -n "${a_extra}"; then
-		ssh ${a_extra} "${a_user}@${a_host}" 'hostname' 2> /dev/null
-		return $?
+		b_ssh_err="$(ssh ${a_extra} "${a_user}@${a_host}" 'hostname' 2>&1)" || b_ssh_status=$?
+	else
+		b_ssh_err="$(ssh -o ConnectTimeout=5 \
+			-o StrictHostKeyChecking=accept-new \
+			-o BatchMode=yes \
+			"${a_user}@${a_host}" 'hostname' 2>&1)" || b_ssh_status=$?
 	fi
-	ssh -o ConnectTimeout=5 \
-		-o StrictHostKeyChecking=accept-new \
-		-o BatchMode=yes \
-		"${a_user}@${a_host}" 'hostname' 2> /dev/null
+
+	if test "${b_ssh_status}" -ne 0; then
+		case "${b_ssh_err}" in
+			*Host*key*verification*failed*)
+				if test "${b_key_warned}" -eq 0; then
+					b_key_warned=1
+					# A fresh disk means a fresh host key. Reused VMIDs keep the
+					# same tls hostname, so known_hosts holds the old key.
+					echo "WARN: ssh host key for ${a_host} does not match known_hosts" >&2
+					echo "WARN: a freshly created guest has a new host key; clear the entry:" >&2
+					echo "WARN:   ssh-keygen -R ${a_host}" >&2
+				fi
+				;;
+		esac
+		return "${b_ssh_status}"
+	fi
+	return 0
 }
 
 fn_try_users() {
 	a_host="${1}"
 	a_extra="${2:-}"
+	b_user=''
 
-	# Try root first (standard/default templates)
-	if b_hostname="$(fn_try_ssh root "${a_host}" "${a_extra}")"; then
-		echo "root"
+	# Try root first (standard/default templates).
+	# No command substitution anywhere: a subshell would drop b_key_warned.
+	if fn_try_ssh root "${a_host}" "${a_extra}"; then
+		b_user='root'
 		return 0
 	fi
 
 	# If SSH responded but auth failed, try app (custom/bnna templates)
 	sleep 2
-	if b_hostname="$(fn_try_ssh app "${a_host}" "${a_extra}")"; then
-		echo "app"
+	if fn_try_ssh app "${a_host}" "${a_extra}"; then
+		b_user='app'
 		return 0
 	fi
 
@@ -114,7 +142,7 @@ fn_wait_dns() {
 
 	b_elapsed=0
 	while test "${b_elapsed}" -lt 20; do
-		if b_hostname="$(fn_try_ssh "${a_user}" "${a_friendly}" "${a_extra}")"; then
+		if fn_try_ssh "${a_user}" "${a_friendly}" "${a_extra}"; then
 			printf 'ssh\tOK\n'
 			return 0
 		fi
@@ -203,14 +231,15 @@ main() {
 		if test "${b_delay}" -gt "${b_remaining}"; then
 			b_delay="${b_remaining}"
 		fi
+
 		echo "# waiting ${b_delay}s (attempt ${b_attempt}, ${b_elapsed}s of ${b_max_wait}s)"
 		sleep "${b_delay}"
 		b_elapsed=$((b_elapsed + b_delay))
-		b_user=$(fn_try_users "${b_host}" "${b_extra}") || true
-		if test -n "${b_user}"; then
+
+		if fn_try_users "${b_host}" "${b_extra}"; then
 			break
 		fi
-	done
+		done
 
 	if test -z "${b_user}"; then
 		echo "ERROR: SSH not ready after ${b_max_wait}s" >&2
