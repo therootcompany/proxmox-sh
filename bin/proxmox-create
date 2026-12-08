@@ -204,6 +204,77 @@ fn_resources_next_index() (
 	echo "${my_next}"
 )
 
+fn_list_templates() (
+	# Step 1: discover all storages that carry vztmpl content
+	my_storages="$(
+		fn_curl -H "${my_auth}" \
+			"${my_base_url}/cluster/resources?type=storage" |
+		jq -r '.data[] | select(.status=="available") | select(.content | test("vztmpl")) | "\(.node) \(.storage)"' |
+		sort -u -k2,2
+	)"
+
+	if test -z "${my_storages}"; then
+		return 0
+	fi
+
+	# Step 2: list templates from each storage, returning full volids
+	printf '%s\n' "${my_storages}" | while IFS=' ' read -r my_node my_storage; do
+		fn_curl -H "${my_auth}" \
+			"${my_base_url}/nodes/${my_node}/storage/${my_storage}/content?content=vztmpl" |
+		jq -r '.data[].volid'
+	done | sort -u
+)
+
+fn_select_template() (
+	my_tmpl_list="$(fn_list_templates)"
+	if test -z "${my_tmpl_list}"; then
+		echo "ERROR: no OS templates found across any available storage" >&2
+		return 1
+	fi
+
+	my_tmpl_count="$(printf '%s\n' "${my_tmpl_list}" | wc -l | tr -d ' ')"
+
+	# position of the env default volid in the list (if set)
+	my_default_num=""
+	if test -n "${PROXMOX_TEMPLATE_DEFAULT:-}" && test -n "${PROXMOX_TEMPLATE_STORAGE:-}"; then
+		my_default_num="$(
+			printf '%s\n' "${my_tmpl_list}" |
+			grep -n -x -F -- "${PROXMOX_TEMPLATE_STORAGE}:${PROXMOX_TEMPLATE_DEFAULT}" |
+			cut -d: -f1 | head -1
+		)"
+	fi
+
+	printf '\nAvailable OS templates:\n' >&2
+	b_n=0
+	printf '%s\n' "${my_tmpl_list}" | while read -r b_line; do
+		b_n=$((b_n + 1))
+		printf '  %d) %s\n' "${b_n}" "${b_line}" >&2
+	done
+	if test -n "${my_default_num}"; then
+		printf '\nSelect template [1-%s, default %s]: ' "${my_tmpl_count}" "${my_default_num}" >&2
+	else
+		printf '\nSelect template [1-%s]: ' "${my_tmpl_count}" >&2
+	fi
+	read -r my_choice
+
+	if test -z "${my_choice}" && test -n "${my_default_num}"; then
+		my_choice="${my_default_num}"
+	fi
+
+	case "${my_choice}" in
+		'' | *[!0-9]*)
+			echo "ERROR: invalid selection '${my_choice}'" >&2
+			return 1
+			;;
+	esac
+	if test "${my_choice}" -lt 1 || test "${my_choice}" -gt "${my_tmpl_count}"; then
+		echo "ERROR: selection out of range (1-${my_tmpl_count})" >&2
+		return 1
+	fi
+
+	printf '%s\n' "${my_tmpl_list}" | sed -n "${my_choice}p"
+)
+
 fn_ssh_keys() (
 	my_key_uri="${1:-}"
 
@@ -744,7 +815,8 @@ fn_help() (
 	echo "    --os 'alpine23'       # lightweight LXC / OCI (Docker) container (host kernel; scalable RAM/CPU)"
 	echo "                          # (alpine23,20,19,18,17 bnna / ubuntu24,22,20 / debian13,12 standard)"
 	echo "                          # or a template: [storage:]vztmpl/alpine-3.23-bnna_....tar.zst"
-	echo "                          # (aliases: --ct, --template; default: PROXMOX_TEMPLATE_STORAGE:PROXMOX_TEMPLATE_DEFAULT from env)"
+	echo "                          # (aliases: --ct, --template; default: PROXMOX_TEMPLATE_STORAGE:PROXMOX_TEMPLATE_DEFAULT from env;"
+	echo "                          #  omit on a tty for an interactive list)"
 	echo "    --kvm 'debian13'      # full KVM (own kernel), cloud-init (0-downtime migration): an image alias"
 	echo "                          # (debian13, debian12, alpine24, ubuntu24)"
 	echo "                          # or an image: [storage:]import/<file>.qcow2 (alias: --import)"
@@ -1107,6 +1179,11 @@ main() (
 	: "${my_target_node:=${PROXMOX_TARGET_NODE}}"
 	if test -n "${PROXMOX_HA_ENABLE:-}"; then
 		: "${my_ha_group:=prefer-${my_target_node}}"
+	fi
+
+	# no --os on a tty: offer the discovered-template picker
+	if test -z "${my_os_tmpl}" && test -t 0; then
+		my_os_tmpl="$(fn_select_template)" || return 1
 	fi
 
 	: "${my_os_tmpl:=${PROXMOX_TEMPLATE_STORAGE}:${PROXMOX_TEMPLATE_DEFAULT}}"
