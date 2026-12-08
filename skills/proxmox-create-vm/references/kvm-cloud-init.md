@@ -76,6 +76,44 @@ visible from either.
 - In the guest the binary is `/usr/bin/qemu-ga`, so `pgrep qemu-guest-agent`
   finds nothing — search for `qemu-ga`.
 
+## Keys-only ssh (`10-keys-only.conf`)
+
+- sshd's option is `KbdInteractiveAuthentication`, not
+  `KeyboardInteractiveAuthentication`. Verified 2026-12-08 on the Alpine 3.24
+  cloud-init image (OpenSSH 10.3p1): a drop-in with the wrong spelling makes
+  `sshd -t` exit 255 (`Bad configuration option: ...`) and `sshd -T` refuses to
+  print any effective config. `sshd -T` prints the key as
+  `kbdinteractiveauthentication`; Debian and Ubuntu print `PermitRootLogin` as
+  `without-password`, the same value as `prohibit-password`.
+- Every image here reads `/etc/ssh/sshd_config.d/*.conf` out of the box: the
+  `Include` glob is at line 15 on Alpine 3.24, line 12 on Debian 12 and Ubuntu 24
+  (verified 2026-12-08; Debian 13 applies the drop-in too, its line number and
+  OpenSSH version were not recorded).
+- Name the file `10-keys-only.conf`. sshd applies directives in read order, so a
+  later file wins on a conflict: cloud-init writes its own
+  `/etc/ssh/sshd_config.d/50-cloud-init.conf` (`PasswordAuthentication no`, seen
+  on Alpine) and Ubuntu's image ships
+  `/etc/ssh/sshd_config.d/60-cloudimg-settings.conf` with the same directive.
+- sshd may not be running when `runcmd` executes: on the Alpine probe
+  (2026-12-08) `rc-service sshd status` reported `stopped`, so the restart is what
+  brings it up. On the systemd images ssh.service validates its own config
+  (`ExecStartPre=/usr/sbin/sshd -t`); Ubuntu's ssh.service is socket-activated
+  (`ssh.socket` listens on 22 and triggers ssh.service on demand, and
+  `systemctl is-enabled ssh` reports `disabled`). Do not gate on a bare `sshd -t`
+  in the guest: while the unit is stopped it fails with 'Missing privilege
+  separation directory: /run/sshd', a directory systemd creates when the unit
+  starts.
+- Proof of a hardened guest, in the guest:
+  ```sh
+  sshd -T | grep -iE 'passwordauthentication|kbdinteractiveauthentication|permitrootlogin'
+  ssh -o BatchMode=yes -o PreferredAuthentications=password -o PubkeyAuthentication=no app@localhost
+  ssh -o BatchMode=yes -o PreferredAuthentications=keyboard-interactive -o PubkeyAuthentication=no app@localhost
+  ```
+  Probes 2026-12-08 (Ubuntu 24, Debian 12, Debian 13, Alpine 3.24): all four
+  printed `passwordauthentication no`, `kbdinteractiveauthentication no` and
+  `permitrootlogin prohibit-password` (`without-password` on Debian and Ubuntu),
+  and both non-key attempts ended with `Permission denied (publickey)`.
+
 ## Creating several guests in one session
 
 - Space the calls. The id stays locked by the create in flight before it appears in
