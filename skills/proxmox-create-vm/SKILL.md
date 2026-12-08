@@ -144,14 +144,20 @@ GW:     10.11.4.1
 3. **SSH access** -- Wait for container init and TLS cert, then confirm:
 
 ```sh
-sh ~/Agents/skills/proxmox/scripts/proxmox-sh-ssh-wait [-e '<ssh-opts>'] <direct-ip-domain> [<friendly-domain>]
+sh ~/Agents/skills/proxmox/scripts/proxmox-sh-ssh-wait [-e '<ssh-opts>'] \
+    [--max-wait <seconds>] <direct-ip-domain> [<friendly-domain>]
 ```
+
+`--max-wait` is the phase-1 budget in seconds. The 37s default suits LXC; a
+`--kvm` guest's first boot takes minutes, so pass `--max-wait 180` for Alpine
+and `--max-wait 600` for Debian or Ubuntu.
 
 `-e` REPLACES the script's default ssh options (flags before positional
 args); include what the environment needs, e.g. when the agent key is the
 authorized one:
 `-e '-o IdentitiesOnly=no -o StrictHostKeyChecking=accept-new'`.
 
-Phase 1: SSH on direct-IP with backoff (7s/15s/15s), auto-detects user (`root` standard, `app` bnna).
+Phase 1: SSH on direct-IP; delays escalate 7s/15s/15s, then 30s, then 60s until
+`--max-wait` is spent. Auto-detects user (`root` standard, `app` bnna).
 Phase 2: If friendly domain given, polls DNS propagation (max 20s).
 On DNS WARN, verify CNAME (subdomain) or A+SRV (apex) records via domainpanel.

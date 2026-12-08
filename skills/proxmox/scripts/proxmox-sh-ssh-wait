@@ -8,9 +8,15 @@ set -u
 # Designed for the agent to confirm SSH access post-create.
 #
 # Usage:
-#   proxmox-sh-ssh-wait [-e '<ssh-opts>'] <direct-ip-domain> [<friendly-domain>]
+#   proxmox-sh-ssh-wait [-e '<ssh-opts>'] [--max-wait <seconds>] \
+#       <direct-ip-domain> [<friendly-domain>]
 #
-# Flags come before positional arguments. -e REPLACES the script's default
+# Flags come before positional arguments. --max-wait is the phase-1 budget in
+# seconds (default 37, which suits LXC). KVM guests take minutes on their first
+# boot: 180 for Alpine, 600 for Debian/Ubuntu. Delays escalate 7s/15s/15s, then
+# 30s, then 60s, so a bigger budget spreads the probes rather than adding load.
+#
+# -e REPLACES the script's default
 # ssh options (ConnectTimeout/StrictHostKeyChecking/BatchMode) with the
 # caller's, for environments whose ssh config needs different constraints,
 # e.g.:
@@ -22,7 +28,7 @@ set -u
 #   proxmox-sh-ssh-wait tls-10-11-4-209.vms.example.com dev-209.example.com
 #   proxmox-sh-ssh-wait -e '-o IdentitiesOnly=no' tls-10-11-4-209.vms.example.com
 #
-# Phase 1: Wait for SSH on the direct-IP domain (7s/15s/15s backoff).
+# Phase 1: Wait for SSH on the direct-IP domain until --max-wait is spent.
 # Phase 2: If a friendly domain is given, poll DNS propagation (max 20s).
 #
 # If the friendly domain fails to resolve, the script prints a WARN
@@ -42,12 +48,24 @@ set -u
 #     - Apex domain: check A record + SRV record (apex only, not subdomains)
 
 fn_usage() {
-	echo "Usage: proxmox-sh-ssh-wait [-e '<ssh-opts>'] <direct-ip-domain> [<friendly-domain>]"
+	echo "Usage: proxmox-sh-ssh-wait [-e '<ssh-opts>'] [--max-wait <seconds>] <direct-ip-domain> [<friendly-domain>]"
 	echo ""
-	echo "Wait for SSH readiness after container creation."
+	echo "Wait for SSH readiness after container or VM creation."
 	echo "Tries root first, then app if auth denied."
 	echo "If friendly domain given, polls DNS propagation (max 20s)."
 	echo "-e replaces the script's default ssh options (e.g. -o IdentitiesOnly=no)."
+	echo "--max-wait is the phase-1 budget in seconds:"
+	echo "  37 (default, LXC) / 180 (Alpine KVM) / 600 (Debian or Ubuntu KVM)"
+}
+
+fn_delay() {
+	a_attempt="${1}"
+	case "${a_attempt}" in
+		1) printf '7\n' ;;
+		2 | 3) printf '15\n' ;;
+		4 | 5 | 6) printf '30\n' ;;
+		*) printf '60\n' ;;
+	esac
 }
 
 fn_try_ssh() {
@@ -116,6 +134,7 @@ fn_wait_dns() {
 main() {
 	# flags first, then positional arguments
 	b_extra=''
+	b_max_wait=37
 	while test "$#" -gt 0; do
 		case "${1}" in
 			-e)
@@ -127,9 +146,23 @@ main() {
 				fi
 				continue
 				;;
+			--max-wait)
+				if test "$#" -gt 1; then
+					b_max_wait="${2}"
+					shift 2
+				else
+					shift
+				fi
+				continue
+				;;
 		esac
 		break
 	done
+
+	if test "${b_max_wait}" -le 0; then
+		echo "ERROR: --max-wait must be a positive number of seconds" >&2
+		return 1
+	fi
 
 	case "${1:-}" in
 		--help | -help | help)
@@ -160,25 +193,27 @@ main() {
 
 	# Phase 1: wait for SSH on direct-IP domain
 	b_user=''
+	b_elapsed=0
+	b_attempt=0
 
-	echo "# waiting 7s..."
-	sleep 7
-	b_user="$(fn_try_users "${b_host}" "${b_extra}")" || true
+	while test "${b_elapsed}" -lt "${b_max_wait}"; do
+		b_attempt=$((b_attempt + 1))
+		b_delay=$(fn_delay "${b_attempt}")
+		b_remaining=$((b_max_wait - b_elapsed))
+		if test "${b_delay}" -gt "${b_remaining}"; then
+			b_delay="${b_remaining}"
+		fi
+		echo "# waiting ${b_delay}s (attempt ${b_attempt}, ${b_elapsed}s of ${b_max_wait}s)"
+		sleep "${b_delay}"
+		b_elapsed=$((b_elapsed + b_delay))
+		b_user=$(fn_try_users "${b_host}" "${b_extra}") || true
+		if test -n "${b_user}"; then
+			break
+		fi
+	done
 
 	if test -z "${b_user}"; then
-		echo "# waiting 15s..."
-		sleep 15
-		b_user="$(fn_try_users "${b_host}" "${b_extra}")" || true
-	fi
-
-	if test -z "${b_user}"; then
-		echo "# waiting 15s..."
-		sleep 15
-		b_user="$(fn_try_users "${b_host}" "${b_extra}")" || true
-	fi
-
-	if test -z "${b_user}"; then
-		echo "ERROR: SSH not ready after 37s" >&2
+		echo "ERROR: SSH not ready after ${b_max_wait}s" >&2
 		return 1
 	fi
 

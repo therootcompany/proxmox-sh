@@ -146,14 +146,18 @@ ssh-wait script handles the backoff timing automatically:
 sh ~/Agents/skills/proxmox/scripts/proxmox-sh-ssh-wait <direct-ip-domain> [<friendly-domain>]
 ```
 
-Flags come first; `-e '<ssh-opts>'` forwards options verbatim to ssh.
-This fleet's default `IdentitiesOnly=yes` blocks agent keys, so pass
-`-e '-o IdentitiesOnly=no -o StrictHostKeyChecking=accept-new'` (per the
-`~/.ssh/config` comment) when the agent key is the authorized one; `-e`
-replaces the script's default ssh options.
+Flags come first. `--max-wait <seconds>` is the phase-1 budget: 37s default
+(LXC). A `--kvm` guest's first boot takes minutes, so pass `--max-wait 180` for
+Alpine and `--max-wait 600` for Debian or Ubuntu.
 
-Phase 1: SSH on direct-IP with backoff (7s/15s/15s), auto-detects user
-(`root` for standard templates, `app` for bnna/custom templates).
+`-e '<ssh-opts>'` replaces the options ssh is run with. This fleet's default
+`IdentitiesOnly=yes` blocks agent keys, so pass
+`-e '-o IdentitiesOnly=no -o StrictHostKeyChecking=accept-new'` (per the
+`~/.ssh/config` comment) when the agent key is the authorized one.
+
+Phase 1: SSH on direct-IP; delays escalate 7s/15s/15s, then 30s, then 60s until
+`--max-wait` is spent. Auto-detects user (`root` for standard templates, `app`
+for bnna/custom templates).
 Phase 2: If friendly domain given, polls DNS propagation via SSH (max 20s).
 
 ### 3. Summary
