@@ -59,6 +59,10 @@ multi-node clusters (e.g. prod).
 The tool prints the resolved env, node, and prefix for confirmation, then
 waits for the create task and polls for the TLS cert.
 
+When creating more than one guest in a session, leave a few seconds between
+`proxmox-create` calls: the id is locked by the create in flight before it shows up
+in the API listing, so the next call can collide with it (HTTP 500, lock timeout).
+
 On success it shows the assigned CTID, IP, and direct-IP domains:
 
 ```
@@ -102,6 +106,11 @@ exclusive. For aliases and `--civendor`/`--ciuser` syntax see
   create a fresh guest, don't reboot.
 - Log in as the `--ciuser` user (default `app`). Fresh disks change host
   keys (`ssh-keygen -R`).
+
+MUST read `references/kvm-cloud-init.md` before editing a
+`snippets/civendor-*.yaml` template or debugging a `--kvm` guest. Creating a guest
+from an existing template does not need it: the budgets and gotchas above are
+enough.
 
 ## Container Layout
 
