@@ -37,10 +37,58 @@ else
 	my_base_url="https://${PROXMOX_HOST}/api2/json"
 fi
 my_curl="curl -k --max-time 15 -fsSL"
+if test -n "${TLS_ROUTER_AUTH:-}"; then
+	my_curl="${my_curl} -H X-TLS-Router-Auth:${TLS_ROUTER_AUTH}"
+fi
+
+fn_guest_type() (
+	my_id="${1:-}"
+
+	if ${my_curl} -H "${my_auth}" \
+		"${my_base_url}/nodes/${PROXMOX_TARGET_NODE}/lxc" |
+		jq -r '.data[].vmid' |
+		grep -qx "${my_id}"; then
+		printf 'lxc\n'
+	elif ${my_curl} -H "${my_auth}" \
+		"${my_base_url}/nodes/${PROXMOX_TARGET_NODE}/qemu" |
+		jq -r '.data[].vmid' |
+		grep -qx "${my_id}"; then
+		printf 'qemu\n'
+	else
+		return 1
+	fi
+)
+
+# A running guest cannot be destroyed; shut it down first.
+fn_stop_and_wait() (
+	my_kind="${1}"
+	my_id="${2}"
+
+	my_task_result="$(
+		${my_curl} -H "${my_auth}" \
+			-X POST \
+			"${my_base_url}/nodes/${PROXMOX_TARGET_NODE}/${my_kind}/${my_id}/status/shutdown"
+	)" || {
+		echo 2>&1 "shutdown not issued for ${my_kind} ${my_id} (already stopped?)"
+		return 0
+	}
+	echo 2>&1 "${my_task_result}"
+
+	my_task_id="$(
+		echo "${my_task_result}" |
+			jq -r '.data'
+	)"
+	if test "${my_task_id}" = "null"; then
+		return 0
+	fi
+
+	fn_wait_status "${my_task_id}"
+)
 
 fn_destroy() (
-	my_ctid="${1:-}"
-	my_url="${my_base_url}/nodes/${PROXMOX_TARGET_NODE}/lxc/${my_ctid}?purge=1&destroy-unreferenced-disks=1"
+	my_kind="${1}"
+	my_id="${2}"
+	my_url="${my_base_url}/nodes/${PROXMOX_TARGET_NODE}/${my_kind}/${my_id}?purge=1&destroy-unreferenced-disks=1"
 	echo 2>&1 "DELETE ${my_url}"
 	my_task_result="$(
 		${my_curl} -H "${my_auth}" \
@@ -60,12 +108,12 @@ fn_destroy() (
 		echo "${my_task_result}" |
 			jq '.'
 		echo ""
-		echo "Error: Create failed"
+		echo "Error: Destroy failed"
 		echo ""
 		exit 1
 	fi
 
-	echo "${my_task_id}"
+	fn_wait_status "${my_task_id}"
 )
 
 fn_wait_status() (
@@ -111,28 +159,39 @@ fn_wait_status() (
 )
 
 main() (
-	my_ctid="${1:-}"
+	my_id="${1:-}"
 
-	if test -z "${my_ctid:-}"; then
-		${my_curl} -H "${my_auth}" \
-			"${my_base_url}/nodes/${PROXMOX_TARGET_NODE}/lxc" | jq -r '.data[]'
+	if test -z "${my_id:-}"; then
+		{
+			${my_curl} -H "${my_auth}" \
+				"${my_base_url}/nodes/${PROXMOX_TARGET_NODE}/lxc" |
+				jq -r '.data[] | "lxc\t\(.vmid)\t\(.name)"'
+			${my_curl} -H "${my_auth}" \
+				"${my_base_url}/nodes/${PROXMOX_TARGET_NODE}/qemu" |
+				jq -r '.data[] | "qemu\t\(.vmid)\t\(.name)"'
+		}
 		echo ""
 		echo "USAGE"
-		echo "    proxmox-destroy <ctid>"
+		echo "    proxmox-destroy <id> [<id> ...]"
 		echo ""
 		echo "EXAMPLE"
 		echo "    proxmox-destroy 999"
 		echo ""
+		echo "id is resolved against lxc and qemu; running guests are"
+		echo "shut down first, then destroyed with purge."
+		echo ""
 		exit 1
 	fi
 
-	for my_ctid in "${@}"; do
-		my_task_id="$(
-			fn_destroy "${my_ctid}"
-		)"
+	for my_id in "${@}"; do
+		my_kind="$(fn_guest_type "${my_id}")" || {
+			echo "Error: no lxc or qemu guest with id ${my_id} on ${PROXMOX_TARGET_NODE}" >&2
+			exit 1
+		}
+		echo "==> ${my_kind} ${my_id}"
+		fn_stop_and_wait "${my_kind}" "${my_id}"
+		fn_destroy "${my_kind}" "${my_id}"
 	done
-	# echo "Waiting for ${my_task_id}..."
-	# fn_wait_status "${my_task_id}"
 )
 
 main "${@:-}"
