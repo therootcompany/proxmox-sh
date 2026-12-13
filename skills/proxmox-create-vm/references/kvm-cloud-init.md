@@ -13,9 +13,10 @@ visible from either.
 - As of Dec 2026, the PVE API has no endpoint for uploading snippet files
   (cloud-init vendor templates). Deploy a template by writing
   `<storage>/snippets/<file>.yaml` on the node's mounted storage.
-- An unresolvable `cicustom` is not an error: the ISO builds without vendor
-  data and the guest boots with stock defaults. Confirm the guest, never the
-  API response.
+- As of 2026-12-12 a `--kvm` guest with no resolvable vendor template is an
+  ERROR listing the available templates; `--civendor none` is the explicit
+  opt-out. Explicit `--import`/image paths get no default (the alias default
+  only follows image aliases). Confirm the guest, never the API response.
 - `runcmd` runs once per disk. Rebuilding the cloud-init ISO after editing a
   template re-runs the config-stage modules but not `runcmd`. To test a
   template change, create a fresh guest.

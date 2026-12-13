@@ -359,6 +359,46 @@ fn_vm_check_image() (
 	echo "${my_img_storage}"
 )
 
+fn_snippet_options() (
+	# The templates shipped with the tool — the names --civendor accepts.
+	my_snip_dir="$(dirname "${0}")/../snippets"
+	for my_snip in "${my_snip_dir}"/civendor-*.yaml; do
+		test -f "${my_snip}" || continue
+		printf '         --civendor %s\n' "$(basename "${my_snip}")"
+	done | sort
+)
+
+fn_vm_check_vendor() (
+	# my_vendor: <storage>:snippets/<file> — the value after 'vendor='.
+	# Mirrors fn_vm_check_image.
+	my_vendor="${1}"
+	case "${my_vendor}" in
+		*:snippets/*) ;;
+		*)
+			test -n "${PROXMOX_SNIPPET_STORAGE:-}" || {
+				echo "ERROR: civendor '${my_vendor}' has no storage; set PROXMOX_SNIPPET_STORAGE" >&2
+				return 1
+			}
+			my_vendor="${PROXMOX_SNIPPET_STORAGE}:snippets/${my_vendor}"
+			;;
+	esac
+	my_vendor_storage="${my_vendor%%:*}"
+	echo "GET ${my_base_url}/nodes/${PROXMOX_TARGET_NODE}/storage/${my_vendor_storage}/content?content=snippets ..." >> /dev/stderr
+	my_snip_contents="$(
+		fn_curl -H "${my_auth}" \
+			"${my_base_url}/nodes/${PROXMOX_TARGET_NODE}/storage/${my_vendor_storage}/content?content=snippets"
+	)"
+	if ! echo "${my_snip_contents}" | jq -r '.data[]?.volid' | grep -qx "${my_vendor}"; then
+		{
+			echo "ERROR: vendor template '${my_vendor}' not found on storage '${my_vendor_storage}'"
+			echo "       Available templates:"
+			fn_snippet_options
+			echo "       Fix the name, deploy the template to the storage, or pass --civendor none to opt out."
+		} >&2
+		return 1
+	fi
+)
+
 fn_sshkeys_urlencode() (
 	# PVE applies url-decoding to sshkeys a second time (after the standard
 	# form-decode), so the value must be sent percent-encoded via
@@ -751,7 +791,9 @@ fn_help() (
 	echo "    --civendor 'debian13' # vendor template (cicustom vendor=): the --kvm <image>"
 	echo "                          # (debian13, debian12, alpine24, ubuntu24), '<file>.yaml',"
 	echo "                          # 'storage-name:snippets/<file>.yaml', or 'none'"
-	echo "                          # (default: follows --kvm: civendor-<image>.yaml from PROXMOX_SNIPPET_STORAGE)"
+	echo "                          # (default: follows --kvm aliases: civendor-<image>.yaml from"
+	echo "                          #  PROXMOX_SNIPPET_STORAGE; explicit image paths get no default)"
+	echo "                          # KVM guests REQUIRE a resolvable template; 'none' opts out"
 	echo "    --ciuser 'app'       # cloud-init user to create and log in as (default: app)"
 	echo "    --os/--ct/--template and --kvm/--import are mutually exclusive (CT or VM)"
 	echo "    --vcpus 2             # range: 1-12"
@@ -1181,6 +1223,25 @@ main() (
 	if echo "${my_hostname}" | grep -q -F '.'; then
 		echo "'hostname' should be the short form: i.e. 'foo', not 'foo.example.com'"
 		return 1
+	fi
+
+	# KVM guests REQUIRE a resolvable vendor template; unresolved builds
+	# silently without fleet setup. 'none' is the explicit opt-out.
+	if test -n "${my_vm}" && test "${my_civendor}" != "none"; then
+		if test -z "${my_cicustom}"; then
+			{
+				echo "ERROR: KVM guest '${my_hostname}' has no vendor template."
+				echo ""
+				echo "       Cloud-init KVM guests need one: DNS, extra-disk mount,"
+				echo "       QGA, sshd hardening."
+				echo ""
+				echo "       Pass --civendor <template> explicitly, or --civendor none to"
+				echo "       opt out. Available templates:"
+				fn_snippet_options
+			} >&2
+			return 1
+		fi
+		fn_vm_check_vendor "${my_cicustom#vendor=}" || return 1
 	fi
 
 	printf "Finding next available id for prefix %s... " "${PROXMOX_ID_PREFIX}" >&2
