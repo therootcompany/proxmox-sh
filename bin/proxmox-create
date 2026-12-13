@@ -359,6 +359,47 @@ fn_vm_check_image() (
 	echo "${my_img_storage}"
 )
 
+fn_snippet_options() (
+	# The templates shipped with the tool — the names --civendor accepts.
+	my_snip_dir="$(dirname "${0}")/../snippets"
+	for my_snip in "${my_snip_dir}"/civendor-*.yaml; do
+		test -f "${my_snip}" || continue
+		printf '         --civendor %s\n' "$(basename "${my_snip}")"
+	done | sort
+)
+
+fn_vm_check_vendor() (
+	# my_vendor: <storage>:snippets/<file> — the value after 'vendor='. Mirrors
+	# fn_vm_check_image: the template must exist on the storage, or the guest
+	# builds without it (which used to happen silently).
+	my_vendor="${1}"
+	case "${my_vendor}" in
+		*:snippets/*) ;;
+		*)
+			test -n "${PROXMOX_SNIPPET_STORAGE:-}" || {
+				echo "ERROR: civendor '${my_vendor}' has no storage; set PROXMOX_SNIPPET_STORAGE" >&2
+				return 1
+			}
+			my_vendor="${PROXMOX_SNIPPET_STORAGE}:snippets/${my_vendor}"
+			;;
+	esac
+	my_vendor_storage="${my_vendor%%:*}"
+	echo "GET ${my_base_url}/nodes/${PROXMOX_TARGET_NODE}/storage/${my_vendor_storage}/content?content=snippets ..." >> /dev/stderr
+	my_snip_contents="$(
+		fn_curl -H "${my_auth}" \
+			"${my_base_url}/nodes/${PROXMOX_TARGET_NODE}/storage/${my_vendor_storage}/content?content=snippets"
+	)"
+	if ! echo "${my_snip_contents}" | jq -r '.data[]?.volid' | grep -qx "${my_vendor}"; then
+		{
+			echo "ERROR: vendor template '${my_vendor}' not found on storage '${my_vendor_storage}'"
+			echo "       Available templates:"
+			fn_snippet_options
+			echo "       Fix the name, deploy the template to the storage, or pass --civendor none to opt out."
+		} >&2
+		return 1
+	fi
+)
+
 fn_sshkeys_urlencode() (
 	# PVE applies url-decoding to sshkeys a second time (after the standard
 	# form-decode), so the value must be sent percent-encoded via
@@ -751,7 +792,10 @@ fn_help() (
 	echo "    --civendor 'debian13' # vendor template (cicustom vendor=): the --kvm <image>"
 	echo "                          # (debian13, debian12, alpine24, ubuntu24), '<file>.yaml',"
 	echo "                          # 'storage-name:snippets/<file>.yaml', or 'none'"
-	echo "                          # (default: follows --kvm: civendor-<image>.yaml from PROXMOX_SNIPPET_STORAGE)"
+	echo "                          # (default: follows --kvm aliases: civendor-<image>.yaml from"
+	echo "                          #  PROXMOX_SNIPPET_STORAGE; explicit image paths get no default)"
+	echo "                          # KVM guests REQUIRE a resolvable template: missing or"
+	echo "                          # unresolved is an error listing options; 'none' opts out"
 	echo "    --ciuser 'app'       # cloud-init user to create and log in as (default: app)"
 	echo "    --os/--ct/--template and --kvm/--import are mutually exclusive (CT or VM)"
 	echo "    --vcpus 2             # range: 1-12"
@@ -1181,6 +1225,29 @@ main() (
 	if echo "${my_hostname}" | grep -q -F '.'; then
 		echo "'hostname' should be the short form: i.e. 'foo', not 'foo.example.com'"
 		return 1
+	fi
+
+	# KVM guests require a vendor template: an explicit --civendor, the
+	# alias/env default, or 'none' as an explicit opt-out. Before this check an
+	# unresolved template built silently with stock defaults (no DNS, extra-disk
+	# setup, QGA, sshd hardening) — notably for explicit --import/--kvm image
+	# paths, where the alias default does not apply. Error and list options.
+	if test -n "${my_vm}" && test "${my_civendor}" != "none"; then
+		if test -z "${my_cicustom}"; then
+			{
+				echo "ERROR: KVM guest '${my_hostname}' has no vendor template."
+				echo ""
+				echo "       Cloud-init KVM guests need one (DNS, extra-disk mount, QGA,"
+				echo "       sshd hardening); without it the guest boots with stock"
+				echo "       defaults and none of the fleet setup runs."
+				echo ""
+				echo "       Pass --civendor <template> explicitly, or --civendor none to"
+				echo "       opt out. Available templates:"
+				fn_snippet_options
+			} >&2
+			return 1
+		fi
+		fn_vm_check_vendor "${my_cicustom#vendor=}" || return 1
 	fi
 
 	printf "Finding next available id for prefix %s... " "${PROXMOX_ID_PREFIX}" >&2
