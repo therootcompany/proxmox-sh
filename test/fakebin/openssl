@@ -1,0 +1,4 @@
+#!/bin/sh
+# Fake openssl for proxmox-create tests: never presents a certificate,
+# so the post-create TLS poll times out instantly (with fake sleep).
+exit 1

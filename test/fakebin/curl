@@ -1,0 +1,99 @@
+#!/bin/sh
+# Fake PVE API for proxmox-create tests (test/fakebin on PATH).
+#
+# Logs one line per call to $FAKE_PVE_LOG: "METHOD URL", plus one
+# "DATA <value>" line per --data-urlencode. Canned responses are JSON
+# files named by the env (missing/empty -> 404):
+#   $FAKE_PVE_RESOURCES -> */cluster/resources
+#   $FAKE_PVE_NODES     -> */nodes (exact suffix)
+#   $FAKE_PVE_IMPORT    -> *content=import*
+#   $FAKE_PVE_SNIPPETS  -> *content=snippets*
+#   */status            -> a finished task (stopped/OK)
+#   POST/PUT            -> a UPID task id
+# Anything else -> 404.
+set -Cue
+
+b_method='GET'
+b_url=''
+b_out=''
+
+while test "$#" -gt 0; do
+	case "$1" in
+		-X)
+			b_method="$2"
+			shift 2
+			;;
+		-o)
+			b_out="$2"
+			shift 2
+			;;
+		--data-urlencode)
+			printf 'DATA %s\n' "$2" >> "${FAKE_PVE_LOG}"
+			shift 2
+			;;
+		-w | --max-time | -H)
+			shift 2
+			;;
+		--insecure | --fail-with-body | -sSL)
+			shift
+			;;
+		http*)
+			b_url="$1"
+			shift
+			;;
+		*)
+			shift
+			;;
+	esac
+done
+
+printf '%s %s\n' "${b_method}" "${b_url}" >> "${FAKE_PVE_LOG}"
+
+b_body=''
+b_code='404'
+case "${b_url}" in
+	*/cluster/resources)
+		if test -s "${FAKE_PVE_RESOURCES:-}"; then
+			b_body=$(cat "${FAKE_PVE_RESOURCES}")
+			b_code='200'
+		fi
+		;;
+	*/nodes)
+		if test -s "${FAKE_PVE_NODES:-}"; then
+			b_body=$(cat "${FAKE_PVE_NODES}")
+			b_code='200'
+		fi
+		;;
+	*content=snippets*)
+		if test -s "${FAKE_PVE_SNIPPETS:-}"; then
+			b_body=$(cat "${FAKE_PVE_SNIPPETS}")
+			b_code='200'
+		fi
+		;;
+	*content=import*)
+		if test -s "${FAKE_PVE_IMPORT:-}"; then
+			b_body=$(cat "${FAKE_PVE_IMPORT}")
+			b_code='200'
+		fi
+		;;
+	*/status)
+		b_body='{"data":{"status":"stopped","exitstatus":"OK"}}'
+		b_code='200'
+		;;
+	*)
+		if test "${b_method}" = 'POST' || test "${b_method}" = 'PUT'; then
+			b_body='{"success":1,"data":"UPID:pve.example:00000000:00000000:00000000:65000000:vzcreate:1:root@pve:"}'
+			b_code='200'
+		fi
+		;;
+esac
+
+if test -z "${b_body}"; then
+	b_body='{"data":null}'
+fi
+if test -n "${b_out}"; then
+	# real curl overwrites -o; noclobber would block that, so rm first
+	rm -f "${b_out}"
+	printf '%s' "${b_body}" > "${b_out}"
+fi
+printf '%s' "${b_code}"

@@ -1,0 +1,4 @@
+#!/bin/sh
+# Fake sleep for proxmox-create tests: instant, so the TLS poll loop
+# does not wait real seconds.
+exit 0
