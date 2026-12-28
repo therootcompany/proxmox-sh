@@ -22,6 +22,12 @@ goto_env_init() {
 	PROXMOX_ID_PREFIX="${PROXMOX_ID_PREFIX:-${PROXMOX_ID_VLAN:-}}"
 	PROXMOX_ID_START="${PROXMOX_ID_START:-51}"
 	PROXMOX_ID_END="${PROXMOX_ID_END:-249}"
+	# Self-signed PVE cert (e.g. geoff.pvec...): PROXMOX_INSECURE=1 in the
+	# env, or --insecure/-k on the command line (applied after parsing).
+	case "${PROXMOX_INSECURE:-}" in
+		1 | true | yes | TRUE | YES) g_insecure='1' ;;
+		*) g_insecure='' ;;
+	esac
 
 	if test -n "${g_show_help:-}" ||
 		{ test -z "${PROXMOX_BASE_URL:-}" && test -z "${PROXMOX_HOST:-}"; } ||
@@ -88,16 +94,22 @@ fn_curl() (
 	b_resp_file="$(mktemp)"
 	trap 'rm -f "${b_resp_file}"' EXIT
 
+	# shellcheck disable=SC2086 # b_curl_insecure is empty or a single --insecure
+	b_curl_insecure=''
+	if test -n "${g_insecure:-}"; then
+		b_curl_insecure='--insecure'
+	fi
+
 	if test -n "${TLS_ROUTER_AUTH:-}"; then
 		b_http_code="$(
-			curl --max-time 15 --fail-with-body -sSL \
+			curl --max-time 15 --fail-with-body -sSL ${b_curl_insecure} \
 				-H "X-TLS-Router-Auth: ${TLS_ROUTER_AUTH}" \
 				-w '%{http_code}' -o "${b_resp_file}" \
 				"$@" 2> /dev/null
 		)" || true
 	else
 		b_http_code="$(
-			curl --max-time 15 --fail-with-body -sSL \
+			curl --max-time 15 --fail-with-body -sSL ${b_curl_insecure} \
 				-w '%{http_code}' -o "${b_resp_file}" \
 				"$@" 2> /dev/null
 		)" || true
@@ -780,6 +792,8 @@ fn_help() (
 	echo ""
 	echo "OPTIONS"
 	echo "    --env 'dev'           # name resolves to ~/.config/proxmox-sh/<name>.env (default: current.env)"
+	echo "    --insecure / -k       # skip TLS verification for the PVE API (self-signed cert;"
+	echo "                          # also: PROXMOX_INSECURE=1 in the env file)"
 	echo "    --target-node 'pve1'  # pve1, pve2, pve3, or pve4 (default: PROXMOX_TARGET_NODE from env)"
 	echo "    --os 'alpine23'       # lightweight LXC / OCI (Docker) container (host kernel; scalable RAM/CPU)"
 	echo "                          # (alpine23,20,19,18,17 bnna / ubuntu24,22,20 / debian13,12 standard)"
@@ -858,6 +872,7 @@ main() (
 	my_extra_storage='0.1'
 	my_os_storage='8'
 	my_ha_group=''
+	my_insecure=''
 
 	case "${1:-}" in
 		version | --version | -V)
@@ -874,6 +889,9 @@ main() (
 			help | --help)
 				fn_help >&2
 				return 0
+				;;
+			--insecure | -k)
+				my_insecure='1'
 				;;
 			--env)
 				my_env="${1:-}"
@@ -1127,6 +1145,9 @@ main() (
 	fi
 
 	goto_env_init "${my_env}"
+	if test -n "${my_insecure:-}"; then
+		g_insecure='1'
+	fi
 	{
 		if test -L "${my_env}"; then
 			# shellcheck disable=SC2012
@@ -1134,6 +1155,7 @@ main() (
 		fi
 
 		echo "PROXMOX_BASE_URL=${my_base_url}"
+		echo "PROXMOX_INSECURE=${g_insecure:-}"
 		echo "PROXMOX_TARGET_NODE=${PROXMOX_TARGET_NODE:-}"
 		echo "PROXMOX_ID_PREFIX=${PROXMOX_ID_PREFIX:-}"
 		if test -n "${PROXMOX_VNET:-}" || test -z "${PROXMOX_BRIDGE:-}"; then
