@@ -3,7 +3,7 @@ set -e
 set -u
 
 fn_version() (
-	echo "proxmox-create v0.2026.12.28-2"
+	echo "proxmox-create v0.2026.12.28-3"
 )
 
 goto_env_init() {
@@ -22,8 +22,9 @@ goto_env_init() {
 	PROXMOX_ID_PREFIX="${PROXMOX_ID_PREFIX:-${PROXMOX_ID_VLAN:-}}"
 	PROXMOX_ID_START="${PROXMOX_ID_START:-51}"
 	PROXMOX_ID_END="${PROXMOX_ID_END:-249}"
-	# Self-signed PVE cert (e.g. geoff.pvec...): PROXMOX_INSECURE=1 in the
-	# env, or --insecure/-k on the command line (applied after parsing).
+	# Self-signed PVE cert (a node presenting a self-signed certificate):
+	# PROXMOX_INSECURE=1 in the env, or --insecure/-k on the command line
+	# (applied after parsing).
 	case "${PROXMOX_INSECURE:-}" in
 		1 | true | yes | TRUE | YES) g_insecure='1' ;;
 		*) g_insecure='' ;;
@@ -216,6 +217,30 @@ fn_resources_next_index() (
 	echo "${my_next}"
 )
 
+fn_vmid_taken() (
+	# Exit 0 = confirmed taken, 1 = free, 2 = API unreachable.
+	my_vmid="${1}"
+	my_resources="$(
+		fn_curl -H "${my_auth}" \
+			"${my_base_url}/cluster/resources"
+	)" || return 2
+	echo "${my_resources}" | jq -r '.data[].vmid' | grep -qx "${my_vmid}"
+)
+
+fn_node_exists() (
+	# Exit 0 when the node exists, or when the API is unreachable (warns
+	# and skips validation); exit 1 only when the API says it is absent.
+	my_node="${1}"
+	my_nodes="$(
+		fn_curl -H "${my_auth}" \
+			"${my_base_url}/nodes"
+	)" || {
+		echo "WARN: could not reach the PVE API; skipping node validation" >&2
+		return 0
+	}
+	echo "${my_nodes}" | jq -r '.data[]?.node' | grep -qx "${my_node}"
+)
+
 fn_ssh_keys() (
 	my_key_uri="${1:-}"
 
@@ -290,9 +315,8 @@ fn_create_lxc() (
 			tr / _
 	)"
 
-	my_search_domain="${PROXMOX_SEARCH_DOMAIN:-}"
-	my_nameserver="${PROXMOX_NAMESERVER:-}"
-	my_bridge="${PROXMOX_VNET:-$PROXMOX_BRIDGE}"
+	my_nameserver="${g_nameserver:-}"
+	my_bridge="${g_vnet:-$g_bridge}"
 	my_features='nesting=1'
 
 	my_fs_pool="${PROXMOX_FS_POOL}"
@@ -301,7 +325,7 @@ fn_create_lxc() (
 	my_mp0_mnt='/mnt/storage'
 	my_mp0_opts='discard;lazytime;noatime;nodev;nosuid'
 	my_net="$(
-		fn_id_to_net "${PROXMOX_ID_PREFIX}" "${my_next_unit}"
+		fn_net_config "${PROXMOX_ID_PREFIX}" "${my_next_unit}" "${g_ip:-}" "${g_cidr:-24}" "${g_gw:-}"
 	)"
 
 	# See POST at <https://pve.proxmox.com/pve-docs/api-viewer/#/nodes/{node}/lxc>
@@ -326,7 +350,7 @@ fn_create_lxc() (
 			--data-urlencode "memory=${my_memory}" \
 			--data-urlencode "swap=0" \
 			--data-urlencode "net0=name=eth0,bridge=${my_bridge}${my_vlan_param},${my_net},rate=91" \
-			--data-urlencode "searchdomain=${PROXMOX_ID_PREFIX}.${my_search_domain}" \
+			--data-urlencode "searchdomain=${g_search_domain}" \
 			--data-urlencode "nameserver=${my_nameserver}" | jq | tee /dev/stderr
 	)"
 	echo '' >> /dev/stderr
@@ -469,13 +493,12 @@ fn_create_vm() (
 			tr / _
 	)"
 
-	my_search_domain="${PROXMOX_SEARCH_DOMAIN:-}"
 	# PVE VM nameserver must be space-separated (commas render as one entry)
-	my_nameserver="$(echo "${PROXMOX_NAMESERVER:-}" | tr ',' ' ')"
-	my_bridge="${PROXMOX_VNET:-$PROXMOX_BRIDGE}"
+	my_nameserver="$(echo "${g_nameserver:-}" | tr ',' ' ')"
+	my_bridge="${g_vnet:-$g_bridge}"
 	my_fs_pool="${PROXMOX_FS_POOL}"
 	my_net="$(
-		fn_id_to_net "${PROXMOX_ID_PREFIX}" "${my_next_unit}"
+		fn_net_config "${PROXMOX_ID_PREFIX}" "${my_next_unit}" "${g_ip:-}" "${g_cidr:-24}" "${g_gw:-}"
 	)"
 	my_mac="$(echo "${my_net}" | sed -nE 's/^hwaddr=([^,]+),.*/\1/p')"
 	my_ipconfig="$(echo "${my_net}" | sed -nE 's/^hwaddr=[^,]+,//p')"
@@ -535,7 +558,7 @@ fn_create_vm() (
 			--data-urlencode "scsi0=${my_fs_pool}:0,import-from=${my_vm_image},format=raw" \
 			--data-urlencode "ipconfig0=${my_ipconfig}" \
 			--data-urlencode "nameserver=${my_nameserver}" \
-			--data-urlencode "searchdomain=${PROXMOX_ID_PREFIX}.${my_search_domain}" \
+			--data-urlencode "searchdomain=${g_search_domain}" \
 			--data-urlencode "sshkeys=${my_sshkeys_enc}" \
 			--data-urlencode "cipassword=${my_password}" \
 			"$@"
@@ -671,15 +694,40 @@ fn_ha_resources_add() (
 		jq -r '.data'
 )
 
-# Example
-# vlan=1109, suffix=142
-# mac = 00:52:11:09:01:42
-# gw = 10.11.9.1
-fn_id_to_net() (
-	# assumed to be always 4-digits (1101-1199)
-	my_id_prefix="${1}"
-	# assumed to be less than 4-digits (51-254)
-	my_next_unit="${2}"
+# Emits: hwaddr=<mac>,ip=<ip>/<cidr>,gw=<gw>
+#
+# Derived (no explicit ip): address is 10.<prefix/100>.<prefix%100>.<unit>,
+# gateway <same-network>.1, MAC 00:52:<p12>:<p34>:<u12>:<u34>. Example:
+# prefix=1109, unit=142 -> hwaddr=00:52:11:09:01:42,ip=10.11.9.142/24,gw=10.11.9.1
+# The arithmetic works for 5-digit prefixes too (12345 -> 10.123.45.<unit>),
+# but the MAC's first byte pair overflows 2 digits and is NOT a valid MAC:
+# pass an explicit --ip for guests outside the 110x-1199 scheme.
+#
+# Explicit ip: the MAC derives from the ip's octets as hex
+# (10.123.45.22 -> 00:52:0a:7b:2d:16), and the gateway must be explicit
+# (enforced in main) — never derived from an unrelated prefix.
+fn_net_config() (
+	my_id_prefix="${1:-}"
+	my_next_unit="${2:-}"
+	my_ip="${3:-}"
+	my_cidr="${4:-24}"
+	my_gw="${5:-}"
+
+	if test -n "${my_ip}"; then
+		if test -z "${my_gw}"; then
+			echo "ERROR: fn_net_config: an explicit ip requires a gateway" >&2
+			return 1
+		fi
+		my_ip_1="$(echo "${my_ip}" | cut -d. -f1)"
+		my_ip_2="$(echo "${my_ip}" | cut -d. -f2)"
+		my_ip_3="$(echo "${my_ip}" | cut -d. -f3)"
+		my_ip_4="$(echo "${my_ip}" | cut -d. -f4)"
+		printf 'hwaddr=00:52:%02x:%02x:%02x:%02x,' \
+			"${my_ip_1}" "${my_ip_2}" "${my_ip_3}" "${my_ip_4}"
+		printf 'ip=%s/%s,' "${my_ip}" "${my_cidr}"
+		printf 'gw=%s' "${my_gw}"
+		return
+	fi
 
 	# we subtract the "1100" prefix from "1108" because leading zeros ("08", "09") are invalid octal in $(())
 	# 1109 => 11, 9
@@ -707,8 +755,12 @@ fn_id_to_net() (
 
 	printf "hwaddr=00:52:%s:%s:%s:%s," \
 		"${my_id_prefix_012}" "${my_id_prefix_034}" "${my_unit_12}" "${my_unit_34}"
-	printf "ip=10.%s.%s.%s/24," \
-		"${my_id_prefix_12}" "${my_id_prefix_34}" "${my_ip_suffix}"
+	printf "ip=10.%s.%s.%s/%s," \
+		"${my_id_prefix_12}" "${my_id_prefix_34}" "${my_ip_suffix}" "${my_cidr}"
+	if test -n "${my_gw}"; then
+		printf "gw=%s" "${my_gw}"
+		return
+	fi
 	printf "gw=10.%s.%s.1" \
 		"${my_id_prefix_12}" "${my_id_prefix_34}"
 )
@@ -794,7 +846,20 @@ fn_help() (
 	echo "    --env 'dev'           # name resolves to ~/.config/proxmox-sh/<name>.env (default: current.env)"
 	echo "    --insecure / -k       # skip TLS verification for the PVE API (self-signed cert;"
 	echo "                          # also: PROXMOX_INSECURE=1 in the env file)"
-	echo "    --target-node 'pve1'  # pve1, pve2, pve3, or pve4 (default: PROXMOX_TARGET_NODE from env)"
+	echo "    --target-node 'pve1'  # PVE node to create on (default: PROXMOX_TARGET_NODE from env)"
+	echo "    --vmid <n>            # explicit VMID, 100-999999999 (max 9 digits, PVE limit); skips auto-allocation"
+	echo "                          # (default: PROXMOX_VMID from env; else allocated from the ID prefix)"
+	echo "    --ip <a.b.c.d>        # explicit IP; may carry an inline /prefix (CIDR); requires --gateway (the .1 gateway is only"
+	echo "                          # derived when the IP is derived from the ID prefix)"
+	echo "                          # (default: PROXMOX_IP from env)"
+	echo "    --cidr <n>            # prefix length, 1-32 (default 24; env PROXMOX_CIDR; --ip /prefix wins)"
+	echo "    --gateway <a.b.c.d>   # gateway (default: PROXMOX_GATEWAY from env)"
+	echo "    --vnet <name>         # SD-zone bridge (overrides PROXMOX_VNET)"
+	echo "    --bridge <name>       # bridge (overrides PROXMOX_BRIDGE)"
+	echo "    --vlan <tag>          # VLAN tag (overrides PROXMOX_VLAN)"
+	echo "    --nameserver <ip>     # guest nameserver (overrides PROXMOX_NAMESERVER)"
+	echo "    --search-domain <d>   # guest search domain, used as-is (default:"
+	echo "                          # <PROXMOX_ID_PREFIX>.PROXMOX_SEARCH_DOMAIN)"
 	echo "    --os 'alpine23'       # lightweight LXC / OCI (Docker) container (host kernel; scalable RAM/CPU)"
 	echo "                          # (alpine23,20,19,18,17 bnna / ubuntu24,22,20 / debian13,12 standard)"
 	echo "                          # or a template: [storage:]vztmpl/alpine-3.23-bnna_....tar.zst"
@@ -873,6 +938,15 @@ main() (
 	my_os_storage='8'
 	my_ha_group=''
 	my_insecure=''
+	my_vmid=''
+	my_ip=''
+	my_cidr=''
+	my_gateway=''
+	my_vnet=''
+	my_bridge=''
+	my_vlan=''
+	my_nameserver=''
+	my_search_domain=''
 
 	case "${1:-}" in
 		version | --version | -V)
@@ -892,6 +966,60 @@ main() (
 				;;
 			--insecure | -k)
 				my_insecure='1'
+				;;
+			--vmid)
+				my_vmid="${1:-}"
+				if test -n "${my_vmid}"; then
+					shift
+				fi
+				;;
+			--ip)
+				my_ip="${1:-}"
+				if test -n "${my_ip}"; then
+					shift
+				fi
+				;;
+			--cidr)
+				my_cidr="${1:-}"
+				if test -n "${my_cidr}"; then
+					shift
+				fi
+				;;
+			--gateway)
+				my_gateway="${1:-}"
+				if test -n "${my_gateway}"; then
+					shift
+				fi
+				;;
+			--vnet)
+				my_vnet="${1:-}"
+				if test -n "${my_vnet}"; then
+					shift
+				fi
+				;;
+			--bridge)
+				my_bridge="${1:-}"
+				if test -n "${my_bridge}"; then
+					shift
+				fi
+				;;
+			--vlan)
+				my_vlan="${1:-}"
+				if test -n "${my_vlan}"; then
+					shift
+				fi
+				;;
+			--nameserver)
+				my_nameserver="${1:-}"
+				if test -n "${my_nameserver}"; then
+					shift
+				fi
+				;;
+			--search-domain)
+				my_search_domain="${1:-}"
+				if test -n "${my_search_domain}"; then
+					shift
+				fi
 				;;
 			--env)
 				my_env="${1:-}"
@@ -986,15 +1114,14 @@ main() (
 				;;
 			--target-node)
 				my_target_node="${1:-}"
-				case "${my_target_node}" in
-					pve1 | pve2 | pve3 | pve4) ;;
-					*)
-						echo "ERROR: --target-node must be 'pve1', 'pve2', 'pve3', or 'pve4'" >&2
-						fn_help >&2
-						return 1
-						;;
-				esac
-				shift
+				if test -z "${my_target_node}"; then
+					echo "ERROR: --target-node requires a node name" >&2
+					fn_help >&2
+					return 1
+				fi
+				if test -n "${1:-}"; then
+					shift
+				fi
 				;;
 			--ct | --os | --template)
 				my_os="${1:-}"
@@ -1148,6 +1275,81 @@ main() (
 	if test -n "${my_insecure:-}"; then
 		g_insecure='1'
 	fi
+
+	# Network and identity resolution: CLI flag > env > derived. The 110x
+	# derivation stays the default path; see fn_net_config.
+	g_vnet=''
+	g_bridge=''
+	if test -n "${my_vnet}"; then
+		g_vnet="${my_vnet}"
+	elif test -n "${my_bridge}"; then
+		g_bridge="${my_bridge}"
+	else
+		g_vnet="${PROXMOX_VNET:-}"
+		g_bridge="${PROXMOX_BRIDGE:-}"
+	fi
+	g_vlan="${my_vlan:-${PROXMOX_VLAN:-}}"
+	g_nameserver="${my_nameserver:-${PROXMOX_NAMESERVER:-}}"
+	# An explicit --search-domain is used as-is; the default keeps the
+	# legacy '<prefix>.<PROXMOX_SEARCH_DOMAIN>' derivation.
+	if test -n "${my_search_domain}"; then
+		g_search_domain="${my_search_domain}"
+	else
+		g_search_domain="${PROXMOX_ID_PREFIX}.${PROXMOX_SEARCH_DOMAIN:-}"
+	fi
+
+	g_vmid="${my_vmid:-${PROXMOX_VMID:-}}"
+	if test -n "${g_vmid}"; then
+		case "${g_vmid}" in
+			*[!0-9]*)
+				echo "ERROR: --vmid must be a number" >&2
+				return 1
+				;;
+		esac
+		if test "${g_vmid}" -lt 100 || test "${g_vmid}" -gt 999999999; then
+			echo "ERROR: --vmid must be between 100 and 999999999 (max 9 digits, PVE limit)" >&2
+			return 1
+		fi
+		b_vmid_check=0
+		fn_vmid_taken "${g_vmid}" || b_vmid_check="$?"
+		if test "${b_vmid_check}" -eq 0; then
+			echo "ERROR: VMID ${g_vmid} is already in use on the cluster" >&2
+			return 1
+		elif test "${b_vmid_check}" -eq 2; then
+			echo "WARN: could not check whether VMID ${g_vmid} is free; continuing" >&2
+		fi
+	fi
+
+	g_ip="${my_ip:-${PROXMOX_IP:-}}"
+	# --ip / PROXMOX_IP may carry an inline /prefix (CIDR notation): 10.0.0.5/24.
+	# Precedence: inline /prefix > --cidr > PROXMOX_CIDR > 24.
+	g_cidr_inline=''
+	case "${g_ip}" in
+		*/*)
+			g_cidr_inline="${g_ip#*/}"
+			g_ip="${g_ip%%/*}"
+			;;
+	esac
+	g_cidr="${g_cidr_inline:-${my_cidr:-${PROXMOX_CIDR:-24}}}"
+	case "${g_cidr}" in
+		*[!0-9]*)
+			echo "ERROR: --cidr must be a number" >&2
+			return 1
+			;;
+	esac
+	if test "${g_cidr}" -lt 1 || test "${g_cidr}" -gt 32; then
+		echo "ERROR: --cidr must be between 1 and 32" >&2
+		return 1
+	fi
+	g_gw="${my_gateway:-${PROXMOX_GATEWAY:-}}"
+	if test -n "${g_ip}" && test -z "${g_gw}"; then
+		{
+			echo "ERROR: --ip requires --gateway (or PROXMOX_GATEWAY in the env)"
+			echo "       the .1 gateway is only derived when the IP is derived from the ID prefix"
+		} >&2
+		return 1
+	fi
+
 	{
 		if test -L "${my_env}"; then
 			# shellcheck disable=SC2012
@@ -1157,18 +1359,30 @@ main() (
 		echo "PROXMOX_BASE_URL=${my_base_url}"
 		echo "PROXMOX_INSECURE=${g_insecure:-}"
 		echo "PROXMOX_TARGET_NODE=${PROXMOX_TARGET_NODE:-}"
-		echo "PROXMOX_ID_PREFIX=${PROXMOX_ID_PREFIX:-}"
-		if test -n "${PROXMOX_VNET:-}" || test -z "${PROXMOX_BRIDGE:-}"; then
-			echo "PROXMOX_VNET=${PROXMOX_VNET:-}"
-		else
-			echo "PROXMOX_BRIDGE=${PROXMOX_BRIDGE:-}"
-			echo "PROXMOX_VLAN=${PROXMOX_VLAN:-}"
+		if test -n "${g_vmid}"; then
+			echo "PROXMOX_VMID=${g_vmid}"
 		fi
-		echo "PROXMOX_SEARCH_DOMAIN=${PROXMOX_SEARCH_DOMAIN:-}"
+		if test -n "${g_ip}"; then
+			echo "PROXMOX_IP=${g_ip}"
+			echo "PROXMOX_CIDR=${g_cidr}"
+			echo "PROXMOX_GATEWAY=${g_gw}"
+		fi
+		echo "PROXMOX_ID_PREFIX=${PROXMOX_ID_PREFIX:-}"
+		if test -n "${g_vnet}"; then
+			echo "PROXMOX_VNET=${g_vnet}"
+		else
+			echo "PROXMOX_BRIDGE=${g_bridge}"
+			echo "PROXMOX_VLAN=${g_vlan}"
+		fi
+		echo "PROXMOX_SEARCH_DOMAIN=${g_search_domain}"
 		echo "DIRECT_IP_DOMAIN=${DIRECT_IP_DOMAIN:-}"
 	} >&2
 
 	: "${my_target_node:=${PROXMOX_TARGET_NODE}}"
+	fn_node_exists "${my_target_node}" || {
+		echo "ERROR: node '${my_target_node}' was not found on the cluster" >&2
+		return 1
+	}
 	if test -n "${PROXMOX_HA_ENABLE:-}"; then
 		: "${my_ha_group:=prefer-${my_target_node}}"
 	fi
@@ -1266,14 +1480,36 @@ main() (
 		fn_vm_check_vendor "${my_cicustom#vendor=}" || return 1
 	fi
 
-	printf "Finding next available id for prefix %s... " "${PROXMOX_ID_PREFIX}" >&2
-	my_next_unit="$(
-		fn_resources_next_index "${PROXMOX_ID_PREFIX}"
-	)"
-	echo "${my_next_unit}" >&2
+	# VMID and IP are independent knobs. The "unit" (last IP octet / MAC
+	# byte pair) is only used to derive an address when no explicit --ip is
+	# given, and it is always auto-allocated here — never inferred from the
+	# VMID's digits. That keeps --vmid, --ip, and --vlan/--vnet/
+	# --bridge independently settable: setting one never forces another.
+	my_next_unit=''
+	if test -z "${g_ip}" || test -z "${g_vmid}"; then
+		# At least one of VMID/IP needs allocating; reserve a free unit.
+		printf "Finding next available id for prefix %s... " "${PROXMOX_ID_PREFIX}" >&2
+		my_next_unit="$(
+			fn_resources_next_index "${PROXMOX_ID_PREFIX}"
+		)"
+		echo "${my_next_unit}" >&2
+	fi
+
+	if test -n "${g_vmid}"; then
+		# Explicit VMID: used as-is, no allocation.
+		my_vmid="${g_vmid}"
+		echo "Using explicit VMID ${my_vmid}" >&2
+	else
+		# This adds leading zeros
+		# first: 1 => 1001
+		my_3digit="$((my_next_unit + 1000))"
+		# then:  1001 => 001
+		my_3digit="$(echo "${my_3digit}" | cut -c'2-4')"
+		my_vmid="${PROXMOX_ID_PREFIX}${my_3digit}"
+	fi
 
 	my_net="$(
-		fn_id_to_net "${PROXMOX_ID_PREFIX}" "${my_next_unit}"
+		fn_net_config "${PROXMOX_ID_PREFIX}" "${my_next_unit}" "${g_ip}" "${g_cidr}" "${g_gw}"
 	)"
 	my_ip="$(
 		echo "${my_net}" |
@@ -1282,13 +1518,6 @@ main() (
 			cut -d'=' -f2 |
 			cut -d'/' -f1
 	)"
-
-	# This adds leading zeros
-	# first: 1 => 1001
-	my_3digit="$((my_next_unit + 1000))"
-	# then:  1001 => 001
-	my_3digit="$(echo "${my_3digit}" | cut -c'2-4')"
-	my_vmid="${PROXMOX_ID_PREFIX}${my_3digit}"
 
 	if test -n "${my_vm}"; then
 		my_id_name='vmid'
@@ -1322,11 +1551,11 @@ main() (
 
 	if test -n "${my_vm}"; then
 		my_task_id="$(
-			fn_create_vm "${my_target_node}" "${PROXMOX_VLAN:-}" "${my_next_unit}" "${my_hostname}" "${my_pubkeys}" "${my_vm_image}" "${my_ram}" "${my_os_storage}" "${my_vcpus}" "${my_vcpu_limit}" "${my_vmid}" "${my_cicustom}" "${my_ciuser}" "${my_extra_storage}" "${my_cpu}" "${my_memory_min}"
+			fn_create_vm "${my_target_node}" "${g_vlan:-}" "${my_next_unit}" "${my_hostname}" "${my_pubkeys}" "${my_vm_image}" "${my_ram}" "${my_os_storage}" "${my_vcpus}" "${my_vcpu_limit}" "${my_vmid}" "${my_cicustom}" "${my_ciuser}" "${my_extra_storage}" "${my_cpu}" "${my_memory_min}"
 		)"
 	else
 		my_task_id="$(
-			fn_create_lxc "${my_target_node}" "${PROXMOX_VLAN:-}" "${my_next_unit}" "${my_hostname}" "${my_pubkeys}" "${my_os_tmpl}" "${my_ram}" "${my_os_storage}" "${my_extra_storage}" "${my_vcpus}" "${my_vcpu_limit}" "${my_vmid}"
+			fn_create_lxc "${my_target_node}" "${g_vlan:-}" "${my_next_unit}" "${my_hostname}" "${my_pubkeys}" "${my_os_tmpl}" "${my_ram}" "${my_os_storage}" "${my_extra_storage}" "${my_vcpus}" "${my_vcpu_limit}" "${my_vmid}"
 		)"
 	fi
 	{
@@ -1357,13 +1586,14 @@ main() (
 	fi
 
 	my_ip_label="$(echo "${my_ip}" | tr '.' '-')"
-	my_ip_domain="tls-${my_ip_label}.${DIRECT_IP_DOMAIN:-$PROXMOX_ID_PREFIX.$PROXMOX_SEARCH_DOMAIN}"
-	my_raw_ip_domain="tcp-${my_ip_label}.${DIRECT_IP_DOMAIN:-$PROXMOX_ID_PREFIX.$PROXMOX_SEARCH_DOMAIN}"
+	my_ip_domain="tls-${my_ip_label}.${DIRECT_IP_DOMAIN:-${g_search_domain}}"
+	my_raw_ip_domain="tcp-${my_ip_label}.${DIRECT_IP_DOMAIN:-${g_search_domain}}"
 
 	# Poll for TLS readiness — the VM and ACME cert may take a moment
 	echo ""
 	printf "Waiting for TLS certificate issuance"
 	b_tls_ok=''
+	# shellcheck disable=SC2034 # loop counter unused; fixed retry count
 	for b_tls_try in 1 2 3 4 5 6; do
 		if echo '' | openssl s_client -connect "${my_ip_domain}:443" \
 			-alpn 'ssh,h2,http/1.1' -servername "${my_ip_domain}" \
@@ -1415,4 +1645,9 @@ main() (
 	} >&2
 )
 
-main "${@:-}"
+# Test hook: test/proxmox-create-test.sh sources this file with
+# PROXMOX_CREATE_SOURCE_ONLY=1 set, to drive the functions without
+# running main.
+if test -z "${PROXMOX_CREATE_SOURCE_ONLY:-}"; then
+	main "${@:-}"
+fi

@@ -134,7 +134,7 @@ Add it when the guest will actually run applications with data on disk.
 
 ## VMID and IP Assignment
 
-VMIDs are auto-assigned: `<PROXMOX_ID_PREFIX><3-digit-index>`.
+By default VMIDs are auto-assigned: `<PROXMOX_ID_PREFIX><3-digit-index>`.
 The index maps to the last IP octet:
 
 ```
@@ -143,6 +143,34 @@ VMID:   1104209
 IP:     10.11.4.209/24
 GW:     10.11.4.1
 ```
+
+Guests outside that scheme (other nodes' networks, pre-allocated VMIDs) are
+set explicitly -- flags win over env, CLI > env > derived:
+
+| Flag | Env fallback | Meaning |
+|---|---|---|
+| `--vmid <n>` | `PROXMOX_VMID` | Explicit VMID (100-999999999, max 9 digits per PVE); skips auto-allocation, checked against the cluster before creating |
+| `--ip <a.b.c.d>[/nn]` | `PROXMOX_IP` | Explicit address, optionally with an inline /prefix (CIDR, e.g. 10.0.0.5/24); requires `--gateway` |
+| `--cidr <n>` | `PROXMOX_CIDR` | Prefix length (default 24; an inline `--ip` /prefix wins) |
+| `--gateway <a.b.c.d>` | `PROXMOX_GATEWAY` | Explicit gateway; `.1` is derived only when the IP is derived |
+| `--vnet` / `--bridge` / `--vlan` | `PROXMOX_VNET` / `PROXMOX_BRIDGE` / `PROXMOX_VLAN` | Network overrides |
+| `--nameserver <ip>` | `PROXMOX_NAMESERVER` | Guest nameserver |
+| `--search-domain <d>` | `PROXMOX_SEARCH_DOMAIN` | Used as-is (default: `<prefix>.<PROXMOX_SEARCH_DOMAIN>`) |
+
+```sh
+proxmox-create --env <profile> --kvm alpine24 --ciuser app \
+    --vmid 12345022 --ip 10.123.45.22 --gateway 10.123.45.1 --cidr 24 \
+    --target-node <node> <hostname> [key-source]
+```
+
+With an explicit `--ip` the guest MAC derives from the IP's octets as hex
+(`10.123.45.22` -> `00:52:0a:7b:2d:16`), not from the ID prefix. The derived
+prefix scheme's MAC is only valid for 4-digit prefixes (1101-1199); the IP
+arithmetic itself also works for 5-digit prefixes, but such guests should
+pass `--ip`/`--vmid` explicitly.
+
+`--target-node` accepts any cluster node (validated against the API when it
+is reachable), not just pve1-pve4.
 
 ## Post-Creation
 

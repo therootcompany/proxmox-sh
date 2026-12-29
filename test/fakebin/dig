@@ -1,0 +1,3 @@
+#!/bin/sh
+# Fake dig for proxmox-create tests: no DNS answers, no network.
+exit 0
